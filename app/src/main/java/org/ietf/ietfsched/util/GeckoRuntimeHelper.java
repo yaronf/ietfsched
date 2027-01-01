@@ -40,6 +40,14 @@ public class GeckoRuntimeHelper {
      * @return The GeckoRuntime instance, or null if creation fails
      */
     public static synchronized GeckoRuntime getRuntime(Context context) {
+        if (sGeckoRuntime != null) {
+            try {
+                sGeckoRuntime.getSettings().setConsoleOutputEnabled(true);
+            } catch (Exception e) {
+                Log.w(TAG, "Failed to enable Gecko console output", e);
+            }
+            return sGeckoRuntime;
+        }
         if (sGeckoRuntime == null) {
             try {
                 // Datatracker's Cloudflare challenge pages send COOP: same-origin, which
@@ -54,7 +62,10 @@ public class GeckoRuntimeHelper {
                     Log.d(TAG, "Using GeckoView config: " + configFile.getAbsolutePath());
                 }
                 sGeckoRuntime = GeckoRuntime.create(context, builder.build());
+                sGeckoRuntime.getSettings().setConsoleOutputEnabled(true);
                 Log.d(TAG, "Created new GeckoRuntime instance");
+                JoinDiag.i("GeckoRuntime created consoleOutput="
+                        + sGeckoRuntime.getSettings().getConsoleOutputEnabled());
             } catch (IllegalStateException e) {
                 // Runtime already exists - this means another fragment created it
                 // but we don't have a reference. We need to recreate our reference.

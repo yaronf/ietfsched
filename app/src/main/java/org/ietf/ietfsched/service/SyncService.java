@@ -17,6 +17,7 @@
 
 package org.ietf.ietfsched.service;
 
+import org.ietf.ietfsched.io.JoinInterimMock;
 import org.ietf.ietfsched.io.LocalExecutor;
 import org.ietf.ietfsched.io.MeetingDetector;
 import org.ietf.ietfsched.io.MeetingMetadata;
@@ -182,6 +183,7 @@ public class SyncService extends IntentService {
 			}
 
 			mLocalExecutor.execute(agenda, meeting.number, sideMeetings);
+			JoinInterimMock.ensureInstalled(getContentResolver());
 			prefs.edit().putString(Prefs.LAST_ETAG, remoteEtag).apply();
 			prefs.edit().putInt(Prefs.LOCAL_VERSION, VERSION_CURRENT).apply();
 			Log.d(TAG, "remote sync finished");

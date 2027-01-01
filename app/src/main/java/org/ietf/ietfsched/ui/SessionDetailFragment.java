@@ -17,6 +17,7 @@
 package org.ietf.ietfsched.ui;
 
 import org.ietf.ietfsched.R;
+import org.ietf.ietfsched.io.JoinInterimMock;
 import org.ietf.ietfsched.io.RemoteExecutor;
 import org.ietf.ietfsched.provider.ScheduleContract;
 import org.json.JSONArray;
@@ -26,6 +27,7 @@ import org.ietf.ietfsched.util.ActivityHelper;
 import org.ietf.ietfsched.util.FractionalTouchDelegate;
 import org.ietf.ietfsched.util.GeckoRuntimeHelper;
 import org.ietf.ietfsched.util.GeckoViewHelper;
+import org.ietf.ietfsched.util.JoinDiag;
 import org.ietf.ietfsched.util.NotifyingAsyncQueryHandler;
 import org.ietf.ietfsched.util.ParserUtils;
 import org.ietf.ietfsched.util.UIUtils;
@@ -68,6 +70,7 @@ import android.widget.CompoundButton;
 import android.widget.ImageView;
 import android.widget.TabHost;
 import android.widget.TextView;
+import android.widget.Toast;
 
 /**
  * A fragment that shows detail information for a session, including session title, abstract,
@@ -145,6 +148,9 @@ public class SessionDetailFragment extends Fragment implements
         }
         
         mSessionId = ScheduleContract.Sessions.getSessionId(mSessionUri);
+        if (getActivity() != null) {
+            JoinInterimMock.ensureInstalled(getActivity());
+        }
         
         // Retain fragment instance across configuration changes to preserve GeckoView state and tab selection
         setRetainInstance(true);
@@ -156,13 +162,20 @@ public class SessionDetailFragment extends Fragment implements
     public void onResume() {	
         super.onResume();
         // Only refresh Notes on resume (package install can affect embedded browser).
-        // Join: reattach GeckoView only — never reload Meetecho or dismiss OAuth mid-login.
+        // Join: reattach GeckoView. Reload only if Gecko closed the session
+        // while locked or backgrounded, and never during OAuth.
         String currentTab = mTabHost != null ? mTabHost.getCurrentTabTag() : null;
         if (TAG_NOTES.equals(currentTab) && mNotesTabManager != null && mSharedGeckoView != null) {
             switchGeckoViewTab(TAG_NOTES);
             if (mTitleString != null) {
                 mNotesTabManager.updateNotesTab(mTitleString, mSharedGeckoView);
             }
+        }
+        JoinDiag.i("sessionDetail onResume tab=" + currentTab
+                + " sessionId=" + mSessionId
+                + " title=" + mTitleString);
+        if (mJoinTabManager != null) {
+            mJoinTabManager.setAppForeground(true);
         }
         if (TAG_JOIN.equals(currentTab) && mJoinTabManager != null) {
             GeckoViewHelper joinHelper = mGeckoViewHelpers.get(TAG_JOIN);
@@ -175,6 +188,7 @@ public class SessionDetailFragment extends Fragment implements
                 mJoinTabManager.updateJoinTab(mTitleString, null, mOnsiteUrl);
             }
         }
+        updateJoinRefreshVisibility();
 
         // Start listening for time updates to adjust "now" bar. TIME_TICK is
         // triggered once per minute, which is how we move the bar over time.
@@ -188,12 +202,27 @@ public class SessionDetailFragment extends Fragment implements
 
     @Override
     public void onPause() {
+        String currentTab = mTabHost != null ? mTabHost.getCurrentTabTag() : mCurrentTabTag;
+        JoinDiag.i("sessionDetail onPause tab=" + currentTab
+                + " sessionId=" + mSessionId);
         GeckoViewHelper joinHelper = mGeckoViewHelpers.get(TAG_JOIN);
         if (joinHelper != null) {
             joinHelper.pauseOAuthTimers();
         }
+        if (mJoinTabManager != null) {
+            mJoinTabManager.setAppForeground(false);
+        }
         super.onPause();
         getActivity().unregisterReceiver(mPackageChangesReceiver);
+    }
+
+    @Override
+    public void onDestroy() {
+        if (mJoinTabManager != null) {
+            mJoinTabManager.stopDiagnostics();
+        }
+        JoinDiag.i("sessionDetail onDestroy sessionId=" + mSessionId);
+        super.onDestroy();
     }
     
     @Override
@@ -282,6 +311,9 @@ public class SessionDetailFragment extends Fragment implements
                 if (!mTabHostReady) {
                     return;
                 }
+                if (mJoinTabManager != null) {
+                    mJoinTabManager.setAppForeground(true);
+                }
                 final boolean isSideMeeting = ParserUtils.isSideMeetingSessionId(mSessionId);
 
                 // Side meetings: Content/Notes disabled; Join opens external URL only on explicit user tap.
@@ -333,6 +365,11 @@ public class SessionDetailFragment extends Fragment implements
                 } else {
                     Log.d(TAG, "onTabChanged: tabId=" + tabId);
                 }
+                GeckoViewHelper joinHelperForLog = mGeckoViewHelpers.get(TAG_JOIN);
+                JoinDiag.i("tabChanged tab=" + tabId
+                        + " sessionId=" + mSessionId
+                        + (joinHelperForLog != null ? " " + joinHelperForLog.diagnosticState() : " joinHelper=null"));
+                updateJoinRefreshVisibility();
             }
         });
 
@@ -554,6 +591,7 @@ public class SessionDetailFragment extends Fragment implements
                 sideLabel.setVisibility(isSideMeeting ? View.VISIBLE : View.GONE);
             }
             setSideMeetingTabsGrayed(isSideMeeting);
+            updateJoinRefreshVisibility();
 
             mUrl = cursor.getString(SessionsQuery.SESSION_URL);
             if (TextUtils.isEmpty(mUrl)) {
@@ -658,11 +696,24 @@ public class SessionDetailFragment extends Fragment implements
     }
 
     @Override
+    public void onPrepareOptionsMenu(Menu menu) {
+        super.onPrepareOptionsMenu(menu);
+        MenuItem refresh = menu.findItem(R.id.menu_join_refresh);
+        if (refresh != null) {
+            refresh.setVisible(isJoinRefreshAvailable());
+        }
+    }
+
+    @Override
     public boolean onOptionsItemSelected(MenuItem item) {
         final String shareString;
         final Intent intent;
 
         switch (item.getItemId()) {
+            case R.id.menu_join_refresh:
+                reloadJoinTab();
+                return true;
+
             case R.id.menu_map:
 /*                intent = new Intent(getActivity().getApplicationContext(),
                         UIUtils.getMapActivityClass(getActivity()));
@@ -749,6 +800,9 @@ public class SessionDetailFragment extends Fragment implements
 
         GeckoViewHelper joinHelper = mGeckoViewHelpers.get(TAG_JOIN);
         if (joinHelper != null && !TAG_JOIN.equals(activeTabId)) {
+            if (joinHelper.isOAuthPopupOpen()) {
+                JoinDiag.i("leaving Join tab dismissed OAuth popup, nextTab=" + activeTabId);
+            }
             joinHelper.dismissOAuthPopupIfOpen();
         }
 
@@ -1214,5 +1268,43 @@ public class SessionDetailFragment extends Fragment implements
         // Otherwise, allow activity to finish (exit session)
         Log.d(TAG, "onBackPressed: Returning false - will exit session (tab=" + currentTab + ", isGeckoViewTab=" + isGeckoTab + ", helper=" + (helper != null) + ", canGoBack=" + canGoBack + ")");
         return false;
+    }
+
+    private boolean isJoinRefreshAvailable() {
+        if (mTabHost == null || ParserUtils.isSideMeetingSessionId(mSessionId)) {
+            return false;
+        }
+        return TAG_JOIN.equals(mTabHost.getCurrentTabTag());
+    }
+
+    private void updateJoinRefreshVisibility() {
+        boolean visible = isJoinRefreshAvailable();
+        if (getActivity() != null) {
+            View actionReload = getActivity().findViewById(R.id.menu_join_refresh);
+            if (actionReload != null) {
+                actionReload.setVisibility(visible ? View.VISIBLE : View.GONE);
+            }
+            getActivity().invalidateOptionsMenu();
+        }
+    }
+
+    private void reloadJoinTab() {
+        JoinDiag.i("manual reload tapped sessionId=" + mSessionId
+                + " tab=" + (mTabHost != null ? mTabHost.getCurrentTabTag() : null));
+        if (!isJoinRefreshAvailable() || mJoinTabManager == null) {
+            JoinDiag.w("manual reload ignored: Join refresh not available");
+            return;
+        }
+        GeckoViewHelper joinHelper = mGeckoViewHelpers.get(TAG_JOIN);
+        if (joinHelper != null && joinHelper.isOAuthPopupOpen()) {
+            Log.d(TAG, "reloadJoinTab: OAuth in progress, skipping reload");
+            JoinDiag.i("manual reload skipped: OAuth in progress " + joinHelper.diagnosticState());
+            Toast.makeText(getActivity(), R.string.join_refresh_oauth, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!mJoinTabManager.reloadJoinEntryUrl(mTitleString, mOnsiteUrl)) {
+            JoinDiag.w("manual reload failed");
+            Toast.makeText(getActivity(), R.string.join_refresh_failed, Toast.LENGTH_SHORT).show();
+        }
     }
 }

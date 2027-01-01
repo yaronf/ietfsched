@@ -17,6 +17,7 @@
 package org.ietf.ietfsched.ui;
 
 import org.ietf.ietfsched.R;
+import org.ietf.ietfsched.io.JoinInterimMock;
 import org.ietf.ietfsched.service.SyncService;
 import org.ietf.ietfsched.util.DetachableResultReceiver;
 import org.ietf.ietfsched.util.MeetingPreferences;
@@ -88,6 +89,12 @@ public class HomeActivity extends BaseActivity {
     protected void onPostCreate(Bundle savedInstanceState) {
         super.onPostCreate(savedInstanceState);
         getActivityHelper().setupHomeActivity();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        JoinInterimMock.ensureInstalled(this);
     }
 
     @Override

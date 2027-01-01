@@ -21,6 +21,9 @@
     <string name="description_search">Search</string>
     <string name="description_map">Map</string>
     <string name="description_refresh">Refresh</string>
+    <string name="description_join_refresh">Reload Join</string>
+    <string name="join_refresh_oauth">Finish Datatracker login before reloading Join.</string>
+    <string name="join_refresh_failed">Could not reload Join.</string>
     <string name="description_share">Share</string>
     <string name="description_export">Export</string>
     <string name="description_star">Star</string>

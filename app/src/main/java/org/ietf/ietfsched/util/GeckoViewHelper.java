@@ -66,6 +66,13 @@ public class GeckoViewHelper {
     private boolean mOAuthCallbackSeen;
     /** True after the main session finishes loading a page (survives brief background). */
     private boolean mMainSessionHasPage;
+    /** Keep Join timers alive while the app is foreground, even if the tab is hidden. */
+    private boolean mDesiredActive = true;
+    /** Meeting-day Join diagnostics; Notes sessions leave this off. */
+    private boolean mJoinDiagnostics;
+    private Boolean mLastLoggedActive;
+    private String mLastTitle;
+    private String mLastPopupTitle;
 
     public interface LoadErrorCallback {
         void onLoadError(String uri);
@@ -75,8 +82,13 @@ public class GeckoViewHelper {
         void onPageLoadComplete(String uri);
     }
 
+    public interface SessionDiedCallback {
+        void onSessionDied(boolean popup);
+    }
+
     private LoadErrorCallback mLoadErrorCallback;
     private PageLoadCallback mPageLoadCallback;
+    private SessionDiedCallback mSessionDiedCallback;
 
     public GeckoViewHelper(Fragment fragment, boolean isDeep) {
         mFragment = fragment;
@@ -91,12 +103,43 @@ public class GeckoViewHelper {
         mPageLoadCallback = callback;
     }
 
+    public void setSessionDiedCallback(SessionDiedCallback callback) {
+        mSessionDiedCallback = callback;
+    }
+
     /**
      * When enabled, {@code window.open} opens a popup {@link GeckoSession} so OAuth can use
      * {@code window.opener} to hand the auth token back to the Meetecho page.
      */
     public void setOAuthPopupsEnabled(boolean enabled) {
         mOAuthPopupsEnabled = enabled;
+    }
+
+    public void setJoinDiagnostics(boolean enabled) {
+        mJoinDiagnostics = enabled;
+    }
+
+    public boolean isDesiredActive() {
+        return mDesiredActive;
+    }
+
+    public boolean isMainSessionOpen() {
+        return mGeckoSession != null && mGeckoSession.isOpen();
+    }
+
+    public String getLastTitle() {
+        return mLastTitle;
+    }
+
+    public String diagnosticState() {
+        return "sessionOpen=" + isMainSessionOpen()
+                + " desiredActive=" + mDesiredActive
+                + " hasPage=" + hasMainSessionContent()
+                + " oauth=" + isOAuthPopupOpen()
+                + " url=" + mCurrentUrl
+                + " title=" + mLastTitle
+                + " popupUrl=" + mPopupCurrentUrl
+                + " popupTitle=" + mLastPopupTitle;
     }
 
     /**
@@ -125,6 +168,7 @@ public class GeckoViewHelper {
             if (mPopupSession != null) {
                 showOAuthPopupSession(mPopupSession);
             }
+            applyActiveState();
             return;
         }
 
@@ -138,6 +182,7 @@ public class GeckoViewHelper {
             if (mPopupSession != null) {
                 showOAuthPopupSession(mPopupSession);
             }
+            applyActiveState();
             return;
         }
 
@@ -167,10 +212,56 @@ public class GeckoViewHelper {
         mGeckoSession = new GeckoSession();
         applyDelegates(mGeckoSession, false);
         mGeckoSession.open(runtime);
+        applyActiveState();
+        if (mJoinDiagnostics) {
+            JoinDiag.i("session created open=" + mGeckoSession.isOpen());
+        }
 
         mGeckoView.setFocusable(true);
         mGeckoView.setFocusableInTouchMode(true);
         mGeckoView.setSession(mGeckoSession);
+    }
+
+    /**
+     * Keep this helper's sessions running or throttled. Inactive Gecko sessions
+     * slow JS timers, which is a likely cause of long Meetecho disconnects.
+     * Join keeps the session active across lock/unlock while the session
+     * screen is still alive.
+     */
+    public void setActive(boolean active) {
+        boolean changed = mDesiredActive != active;
+        mDesiredActive = active;
+        applyActiveState();
+        if (mJoinDiagnostics && changed) {
+            JoinDiag.i("setActive " + active + " " + diagnosticState());
+        }
+    }
+
+    public boolean hasOpenSession() {
+        return mGeckoSession != null;
+    }
+
+    private void applyActiveState() {
+        try {
+            if (mGeckoSession != null) {
+                mGeckoSession.setActive(mDesiredActive);
+            }
+            if (mPopupSession != null) {
+                mPopupSession.setActive(mDesiredActive);
+            }
+            if (mJoinDiagnostics
+                    && (mLastLoggedActive == null || mLastLoggedActive.booleanValue() != mDesiredActive)) {
+                mLastLoggedActive = mDesiredActive;
+                JoinDiag.i("appliedActive " + mDesiredActive
+                        + " mainOpen=" + (mGeckoSession != null && mGeckoSession.isOpen())
+                        + " popupOpen=" + (mPopupSession != null && mPopupSession.isOpen()));
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "applyActiveState: failed, active=" + mDesiredActive, e);
+            if (mJoinDiagnostics) {
+                JoinDiag.w("applyActiveState failed active=" + mDesiredActive, e);
+            }
+        }
     }
 
     /** @return unopened session — GeckoView opens it after {@code onNewSession}. */
@@ -178,6 +269,7 @@ public class GeckoViewHelper {
         GeckoSession popup = new GeckoSession();
         applyDelegates(popup, true);
         mPopupSession = popup;
+        applyActiveState();
         mOAuthCallbackSeen = false;
         // Keep Meetecho on the main GeckoView (attached) for window.opener handoff.
         // Show the popup in the activity content root (same window) so Paste/ActionMode works.
@@ -312,6 +404,21 @@ public class GeckoViewHelper {
             }
 
             @Override
+            public void onLocationChange(GeckoSession s, String url,
+                    java.util.List<GeckoSession.PermissionDelegate.ContentPermission> perms,
+                    Boolean hasUserGesture) {
+                if (!isPopup && url != null) {
+                    mCurrentUrl = url;
+                }
+                if (!mJoinDiagnostics) {
+                    return;
+                }
+                JoinDiag.i("location popup=" + isPopup
+                        + " gesture=" + hasUserGesture
+                        + " url=" + url);
+            }
+
+            @Override
             public void onCanGoBack(GeckoSession s, boolean canGoBack) {
                 if (isPopup) {
                     return;
@@ -327,6 +434,9 @@ public class GeckoViewHelper {
             public GeckoResult<String> onLoadError(GeckoSession s, String uri,
                     org.mozilla.geckoview.WebRequestError error) {
                 Log.w(TAG, "onLoadError: popup=" + isPopup + " uri=" + uri + " error=" + error);
+                if (mJoinDiagnostics) {
+                    JoinDiag.w("loadError popup=" + isPopup + " uri=" + uri + " error=" + error);
+                }
                 if (!isPopup && mLoadErrorCallback != null && uri != null && !uri.startsWith("data:")) {
                     mLoadErrorCallback.onLoadError(uri);
                 }
@@ -369,12 +479,18 @@ public class GeckoViewHelper {
                     mCurrentUrl = url;
                 }
                 Log.d(TAG, "onPageStart: popup=" + isPopup + " url=" + url);
+                if (mJoinDiagnostics) {
+                    JoinDiag.i("pageStart popup=" + isPopup + " url=" + url);
+                }
             }
 
             @Override
             public void onPageStop(GeckoSession s, boolean success) {
                 String url = isPopup ? mPopupCurrentUrl : mCurrentUrl;
                 Log.d(TAG, "onPageStop: popup=" + isPopup + " success=" + success + " url=" + url);
+                if (mJoinDiagnostics) {
+                    JoinDiag.i("pageStop popup=" + isPopup + " success=" + success + " url=" + url);
+                }
                 if (!success) {
                     // Transient failures during redirects/reloads are common; only surface a
                     // user-visible error when navigation has fully stopped on the failed URL.
@@ -392,6 +508,14 @@ public class GeckoViewHelper {
         session.setContentDelegate(new GeckoSession.ContentDelegate() {
             @Override
             public void onTitleChange(GeckoSession s, String title) {
+                if (isPopup) {
+                    mLastPopupTitle = title;
+                } else {
+                    mLastTitle = title;
+                }
+                if (mJoinDiagnostics) {
+                    JoinDiag.i("title popup=" + isPopup + " title=" + title);
+                }
                 if (isPopup || mPendingCSS == null || mPendingCSS.isEmpty()) {
                     return;
                 }
@@ -419,6 +543,52 @@ public class GeckoViewHelper {
             public void onFullScreen(GeckoSession s, boolean fullScreen) {
                 // Not used
             }
+
+            @Override
+            public void onCrash(GeckoSession s) {
+                Log.e(TAG, "onCrash: popup=" + isPopup);
+                if (mJoinDiagnostics) {
+                    JoinDiag.w("content process CRASH popup=" + isPopup + " " + diagnosticState());
+                }
+                if (mSessionDiedCallback != null) {
+                    mSessionDiedCallback.onSessionDied(isPopup);
+                }
+            }
+
+            @Override
+            public void onKill(GeckoSession s) {
+                Log.e(TAG, "onKill: popup=" + isPopup);
+                if (mJoinDiagnostics) {
+                    JoinDiag.w("content process KILL popup=" + isPopup + " " + diagnosticState());
+                }
+                if (mSessionDiedCallback != null) {
+                    mSessionDiedCallback.onSessionDied(isPopup);
+                }
+            }
+        });
+
+        session.setMediaDelegate(new GeckoSession.MediaDelegate() {
+            @Override
+            public void onRecordingStatusChanged(GeckoSession s,
+                    GeckoSession.MediaDelegate.RecordingDevice[] devices) {
+                if (!mJoinDiagnostics) {
+                    return;
+                }
+                StringBuilder sb = new StringBuilder();
+                sb.append("recording popup=").append(isPopup).append(" devices=");
+                if (devices == null || devices.length == 0) {
+                    sb.append("none");
+                } else {
+                    for (int i = 0; i < devices.length; i++) {
+                        if (i > 0) {
+                            sb.append(',');
+                        }
+                        sb.append("type=").append(devices[i].type)
+                                .append("/status=").append(devices[i].status);
+                    }
+                }
+                JoinDiag.i(sb.toString());
+            }
         });
     }
 
@@ -428,6 +598,9 @@ public class GeckoViewHelper {
         }
         mPopupCurrentUrl = url;
         Log.d(TAG, "updatePopupLocation: " + url);
+        if (mJoinDiagnostics) {
+            JoinDiag.i("oauthPopup url=" + url);
+        }
         if (looksLikeCloudflareChallenge(url)) {
             Log.w(TAG, "OAuth popup hit Cloudflare challenge URL (COOP may sever window.opener): " + url);
         }
@@ -576,7 +749,11 @@ public class GeckoViewHelper {
         if (mInitialUrl == null) {
             mInitialUrl = url;
         }
+        if (mJoinDiagnostics) {
+            JoinDiag.i("loadUrl " + url + " " + diagnosticState());
+        }
         mGeckoSession.loadUri(url);
+        applyActiveState();
     }
 
     public void injectCSS(String css) {
@@ -709,5 +886,10 @@ public class GeckoViewHelper {
         mInitialLoadComplete = false;
         mCurrentUrl = null;
         mMainSessionHasPage = false;
+        mLastTitle = null;
+        mLastPopupTitle = null;
+        if (mJoinDiagnostics) {
+            JoinDiag.i("session cleanup");
+        }
     }
 }
